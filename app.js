@@ -1,25 +1,91 @@
 (() => {
   'use strict';
   const KEY = 'option-log-v1';
+  const DB_NAME = 'option-log-local-v2';
+  const DB_STORE = 'journal';
   const defaults = {version:1,settings:{startingCapital:0,currency:'USD',multiplier:100},positions:[]};
   const $ = id => document.getElementById(id);
   const clone = value => JSON.parse(JSON.stringify(value));
   const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
   const today = () => new Date().toLocaleDateString('en-CA');
   const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  let data = load();
+  let data = loadLegacy();
+  let db = null;
   let currentView = 'dashboard', filter = 'all', entryMode = 'open', planMode = 'long', activePositionId = null, toastTimer;
 
-  function load(){
+  function loadLegacy(){
     try {
       const saved = JSON.parse(localStorage.getItem(KEY));
       if (saved && saved.version === 1 && saved.settings && Array.isArray(saved.positions)) return saved;
     } catch (_) {}
     return clone(defaults);
   }
-  function save(){
-    try { localStorage.setItem(KEY, JSON.stringify(data)); return true; }
-    catch (_) { toast('儲存失敗：請檢查瀏覽器儲存空間'); return false; }
+  function openDatabase(){
+    return new Promise((resolve,reject)=>{
+      if(!('indexedDB' in window)){reject(new Error('IndexedDB unavailable'));return}
+      const request=indexedDB.open(DB_NAME,1);
+      request.onupgradeneeded=()=>request.result.createObjectStore(DB_STORE);
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+      request.onblocked=()=>reject(new Error('Database upgrade blocked'));
+    });
+  }
+  function readDatabase(){
+    return new Promise((resolve,reject)=>{
+      const tx=db.transaction(DB_STORE,'readonly');
+      const request=tx.objectStore(DB_STORE).get('current');
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+      tx.onerror=()=>reject(tx.error);
+    });
+  }
+  function writeDatabase(value){
+    return new Promise((resolve,reject)=>{
+      const tx=db.transaction(DB_STORE,'readwrite');
+      tx.objectStore(DB_STORE).put(value,'current');
+      tx.oncomplete=resolve;
+      tx.onerror=()=>reject(tx.error);
+      tx.onabort=()=>reject(tx.error||new Error('Database transaction aborted'));
+    });
+  }
+  async function initializeStorage(){
+    const shell=document.querySelector('.app-shell');
+    shell.inert=true;shell.setAttribute('aria-busy','true');
+    try {
+      db=await openDatabase();
+      const stored=await readDatabase();
+      let legacy;
+      try {legacy=JSON.parse(localStorage.getItem(KEY))} catch (_) {}
+      if(validImport(legacy)){
+        data=legacy;
+        await writeDatabase(data);
+      }else if(stored!==undefined){
+        if(!validImport(stored))throw new Error('Invalid saved data');
+        data=stored;
+      }else{
+        await writeDatabase(data);
+      }
+      try {localStorage.removeItem(KEY)} catch (_) {}
+    } catch (_) {
+      if(db)db.close();db=null;
+      data=loadLegacy();
+      toast('本機資料庫無法使用，暫以瀏覽器基本儲存方式記錄');
+    } finally {
+      shell.inert=false;shell.removeAttribute('aria-busy');
+      render();
+    }
+  }
+  async function save(){
+    const shell=document.querySelector('.app-shell');
+    shell.inert=true;
+    try {
+      if(db)await writeDatabase(data);
+      else localStorage.setItem(KEY,JSON.stringify(data));
+      return true;
+    } catch (_) {
+      toast('儲存失敗：請檢查裝置儲存空間，並匯出 JSON 備份');
+      return false;
+    } finally {shell.inert=false}
   }
   function money(value, digits=2){return new Intl.NumberFormat('en-US',{style:'currency',currency:data.settings.currency,minimumFractionDigits:digits,maximumFractionDigits:digits}).format(value || 0)}
   function signedMoney(value){return `${value>0?'+':''}${money(value)}`}
@@ -170,8 +236,9 @@
       $('trade-preview').textContent=`這次平倉預計盈虧：${signedMoney(pl)}（已扣開倉分攤費用及平倉費用）`;
     }
   }
-  function addTrade(event){
+  async function addTrade(event){
     event.preventDefault();$('trade-error').textContent='';
+    const previous=clone(data);
     const qty=Number($('contracts').value),fee=Number($('fee').value),date=$('trade-date').value,notes=$('notes').value.trim();
     if(!isWhole(qty)||$('fee').value===''||!Number.isFinite(fee)||fee<0||!date){$('trade-error').textContent='請填寫有效的數量、日期及手續費。';return}
     if(entryMode==='open'){
@@ -202,7 +269,7 @@
         pos.closings.push({id:uid(),contracts:qty,premium,fee,date,notes});
       }
     }
-    if(!save())return;
+    if(!await save()){data=previous;return}
     const result=entryMode==='open'?'已記錄開倉':'已記錄平倉，結餘已更新';
     closeDialog('trade-dialog');resetTradeForm();showView('trades');toast(result);
   }
@@ -257,7 +324,7 @@
   }
   async function importData(event){
     const file=event.target.files?.[0];if(!file)return;
-    try {const parsed=JSON.parse(await file.text());if(!validImport(parsed))throw new Error('invalid');if(!confirm('匯入會覆蓋目前所有設定及交易記錄。確定繼續？'))return;data={version:1,settings:parsed.settings,positions:parsed.positions};if(save()){render();toast('已匯入備份')}}
+    try {const parsed=JSON.parse(await file.text());if(!validImport(parsed))throw new Error('invalid');if(!confirm('匯入會覆蓋目前所有設定及交易記錄。確定繼續？'))return;const previous=data;data={version:1,settings:parsed.settings,positions:parsed.positions};if(await save()){render();toast('已匯入備份')}else data=previous}
     catch(_){toast('匯入失敗：檔案格式不正確')}finally{event.target.value=''}
   }
 
@@ -277,16 +344,16 @@
   ['contracts','premium','fee','side','long-strike','short-strike','spread-debit','spread-credit'].forEach(id=>$(id).addEventListener('input',renderTradePreview));
   ['plan-entry','plan-stop','plan-capital','plan-risk','plan-spread-debit','plan-spread-fee'].forEach(id=>$(id).addEventListener('input',renderPlanner));
   $('trade-form').addEventListener('submit',addTrade);
-  $('settings-form').addEventListener('submit',event=>{event.preventDefault();const capital=Number($('starting-capital').value),mult=Number($('multiplier').value);if(!Number.isFinite(capital)||capital<0||!isWhole(mult)){toast('請輸入有效起始資金及合約乘數');return}if(data.positions.length&&mult!==data.settings.multiplier&&!confirm('更改合約乘數會重新計算過往全部交易盈虧。確定繼續？'))return;data.settings={startingCapital:capital,currency:$('currency').value,multiplier:mult};if(save()){render();toast('設定已儲存')}});
+  $('settings-form').addEventListener('submit',async event=>{event.preventDefault();const capital=Number($('starting-capital').value),mult=Number($('multiplier').value);if(!Number.isFinite(capital)||capital<0||!isWhole(mult)){toast('請輸入有效起始資金及合約乘數');return}if(data.positions.length&&mult!==data.settings.multiplier&&!confirm('更改合約乘數會重新計算過往全部交易盈虧。確定繼續？'))return;const previous=data.settings;data.settings={startingCapital:capital,currency:$('currency').value,multiplier:mult};if(await save()){render();toast('設定已儲存')}else data.settings=previous});
   $('export-button').addEventListener('click',exportData);$('import-file').addEventListener('change',importData);
-  $('reset-button').addEventListener('click',()=>{if(!data.positions.length){toast('暫時沒有交易記錄');return}if(!confirm('確定清除所有交易記錄？此操作無法復原，建議先匯出備份。'))return;data.positions=[];if(save()){render();toast('交易記錄已清除')}});
-  document.addEventListener('click',event=>{
+  $('reset-button').addEventListener('click',async ()=>{if(!data.positions.length){toast('暫時沒有交易記錄');return}if(!confirm('確定清除所有交易記錄？此操作無法復原，建議先匯出備份。'))return;const previous=data.positions;data.positions=[];if(await save()){render();toast('交易記錄已清除')}else data.positions=previous});
+  document.addEventListener('click',async event=>{
     const positionButton=event.target.closest('[data-position]');if(positionButton){showDetail(positionButton.dataset.position);return}
     if(event.target.closest('.empty-add')){resetTradeForm();setEntryMode('open');openDialog('trade-dialog');return}
-    const delClose=event.target.closest('[data-delete-close]');if(delClose){const p=data.positions.find(x=>x.id===activePositionId);if(p&&confirm('確定刪除這筆平倉記錄？')){p.closings=p.closings.filter(c=>c.id!==delClose.dataset.deleteClose);if(save()){render();showDetail(p.id);toast('平倉記錄已刪除')}}return}
-    if(event.target.id==='delete-position'){const p=data.positions.find(x=>x.id===activePositionId);if(p&&confirm(`確定刪除 ${p.symbol} 整筆交易及所有平倉記錄？`)){data.positions=data.positions.filter(x=>x.id!==p.id);if(save()){closeDialog('detail-dialog');render();toast('交易已刪除')}}return}
+    const delClose=event.target.closest('[data-delete-close]');if(delClose){const p=data.positions.find(x=>x.id===activePositionId);if(p&&confirm('確定刪除這筆平倉記錄？')){const previous=p.closings;p.closings=p.closings.filter(c=>c.id!==delClose.dataset.deleteClose);if(await save()){render();showDetail(p.id);toast('平倉記錄已刪除')}else p.closings=previous}return}
+    if(event.target.id==='delete-position'){const p=data.positions.find(x=>x.id===activePositionId);if(p&&confirm(`確定刪除 ${p.symbol} 整筆交易及所有平倉記錄？`)){const previous=data.positions;data.positions=data.positions.filter(x=>x.id!==p.id);if(await save()){closeDialog('detail-dialog');render();toast('交易已刪除')}else data.positions=previous}return}
     if(event.target.id==='detail-close-position'){const id=activePositionId;closeDialog('detail-dialog');resetTradeForm();setEntryMode('close');renderCloseOptions();$('close-position').value=id;$('contracts').value=String(remaining(data.positions.find(p=>p.id===id)));renderCloseSummary();openDialog('trade-dialog')}
   });
-  render();
+  initializeStorage();
 })();
 
